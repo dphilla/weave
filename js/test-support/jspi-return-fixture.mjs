@@ -1,153 +1,54 @@
+// Minimal Woven-ABI-valid Wasm module (validated by WebAssembly.validate +
+// validateModuleAbi) with scalar-returning host imports (i32/i64), a nested
+// loop helper, async __weave_init, and a checkpoint/resume unwind path.
 import { validateModuleAbi } from "../weave.mjs";
 
 const HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 const CONTROLS = [
-  "__weave_state",
-  "__weave_flag",
-  "__weave_entry",
-  "__weave_ctr",
-  "__weave_sp",
-  "__weave_stack_base",
-  "__weave_stack_end",
-  "__weave_rbase",
+  "__weave_state", "__weave_flag", "__weave_entry", "__weave_ctr",
+  "__weave_sp", "__weave_stack_base", "__weave_stack_end", "__weave_rbase",
 ];
-const META_TYPES = new Map([["i32", 0], ["i64", 1]]);
-const CORE_TYPES = new Map([["i32", 0x7f], ["i64", 0x7e]]);
+const META_TY = { i32: 0, i64: 1 };
+const CORE_TY = { i32: 0x7f, i64: 0x7e };
+const ENC = new TextEncoder();
 
-function uleb(value) {
-  const bytes = [];
-  do {
-    let byte = value & 0x7f;
-    value = Math.floor(value / 128);
-    if (value !== 0) byte |= 0x80;
-    bytes.push(byte);
-  } while (value !== 0);
-  return bytes;
+function uleb(v) {
+  const out = [];
+  do { let b = v & 0x7f; v = Math.floor(v / 128); if (v) b |= 0x80; out.push(b); } while (v);
+  return out;
 }
 
-function sleb(value) {
-  const bytes = [];
-  let more = true;
-  while (more) {
-    let byte = value & 0x7f;
-    value >>= 7;
-    const sign = (byte & 0x40) !== 0;
-    more = !((value === 0 && !sign) || (value === -1 && sign));
-    if (more) byte |= 0x80;
-    bytes.push(byte);
+function sleb(v) {
+  const out = [];
+  for (;;) {
+    let b = v & 0x7f; v >>= 7;
+    const done = (v === 0 && !(b & 0x40)) || (v === -1 && (b & 0x40));
+    out.push(done ? b : b | 0x80);
+    if (done) return out;
   }
-  return bytes;
 }
 
-function name(value) {
-  const bytes = [...new TextEncoder().encode(value)];
-  return [...uleb(bytes.length), ...bytes];
-}
+const str = (s) => { const b = [...ENC.encode(s)]; return [...uleb(b.length), ...b]; };
+const sec = (id, body) => [id, ...uleb(body.length), ...body];
+const fnBody = (ops, locals = []) => {
+  const decl = locals.length ? [...uleb(locals.length), ...locals.flatMap((t) => [1, CORE_TY[t]])] : [0];
+  const b = [...decl, ...ops, 0x0b];
+  return [...uleb(b.length), ...b];
+};
+const i32 = (v) => [0x41, ...sleb(v)];
+const setG = (idx, v) => [...i32(v), 0x24, ...uleb(idx)];
+const store32 = (off = 0) => [0x36, 0x02, ...uleb(off)];
+const load32 = (off = 0) => [0x28, 0x02, ...uleb(off)];
+const entryBody = (idx, ops) => fnBody([...setG(2, idx), ...setG(7, 0), ...setG(1, 0), ...ops]);
 
-function section(id, payload) {
-  return [id, ...uleb(payload.length), ...payload];
-}
-
-function encodeTypes(types) {
-  return [
-    ...uleb(types.length),
-    ...types.flatMap(({ params, results }) => [
-      0x60,
-      ...uleb(params.length),
-      ...params.map((type) => CORE_TYPES.get(type)),
-      ...uleb(results.length),
-      ...results.map((type) => CORE_TYPES.get(type)),
-    ]),
-  ];
-}
-
-function encodeMeta(entries, imports) {
-  const bytes = [...new TextEncoder().encode("WVMT"), 1, 0, 1, 0, 0, 0];
-  const u16 = (value) => bytes.push(value & 0xff, (value >> 8) & 0xff);
-  const u32 = (value) => bytes.push(
-    value & 0xff,
-    (value >> 8) & 0xff,
-    (value >> 16) & 0xff,
-    (value >> 24) & 0xff,
-  );
-  const string = (value) => {
-    const encoded = [...new TextEncoder().encode(value)];
-    u32(encoded.length);
-    bytes.push(...encoded);
-  };
-  const types = (values) => {
-    u16(values.length);
-    for (const value of values) bytes.push(META_TYPES.get(value));
-  };
-  u16(entries.length);
-  for (const entry of entries) {
-    string(entry.name);
-    types(entry.params);
-    types(entry.results);
-  }
-  u16(1);
-  string("memory");
-  u16(imports.length);
-  for (const imported of imports) {
-    string(imported.module);
-    string(imported.name);
-    types(imported.params);
-    types(imported.results);
-  }
-  u16(CONTROLS.length);
-  for (const control of CONTROLS) string(control);
-  u32(0);
-  u32(16);
-  return bytes;
-}
-
-function functionBody(instructions, localTypes = []) {
-  const declarations = localTypes.length === 0
-    ? [0]
-    : [
-      ...uleb(localTypes.length),
-      ...localTypes.flatMap((type) => [1, CORE_TYPES.get(type)]),
-    ];
-  const body = [...declarations, ...instructions, 0x0b];
-  return [...uleb(body.length), ...body];
-}
-
-function i32Const(value) {
-  return [0x41, ...sleb(value)];
-}
-
-function i64Const(value) {
-  return [0x42, ...sleb(value)];
-}
-
-function setGlobal(index, value) {
-  return [...i32Const(value), 0x24, ...uleb(index)];
-}
-
-function selectEntry(index) {
-  return [...setGlobal(2, index), ...setGlobal(7, 0)];
-}
-
-function i32Store(offset = 0) {
-  return [0x36, 0x02, ...uleb(offset)];
-}
-
-function i32Load(offset = 0) {
-  return [0x28, 0x02, ...uleb(offset)];
-}
-
-function entryBody(index, instructions) {
-  return functionBody([...selectEntry(index), ...setGlobal(1, 0), ...instructions]);
-}
-
-const entries = [
+const ENTRIES = [
   { name: "add", params: [], results: ["i32"] },
   { name: "wide", params: [], results: ["i64"] },
   { name: "loop", params: ["i32"], results: ["i32"] },
   { name: "read", params: [], results: ["i32"] },
   { name: "checkpoint", params: [], results: ["i32"] },
 ];
-const hostImports = [
+const HOST_IMPORTS = [
   { module: "host", name: "value", params: [], results: ["i32"] },
   { module: "host", name: "wide", params: [], results: ["i64"] },
   { module: "host", name: "tick", params: ["i32"], results: ["i32"] },
@@ -156,139 +57,72 @@ const hostImports = [
   { module: "host", name: "second", params: [], results: ["i32"] },
 ];
 
+function encodeMeta() {
+  const b = [...ENC.encode("WVMT"), 1, 0, 1, 0, 0, 0];
+  const u16 = (v) => b.push(v & 0xff, (v >> 8) & 0xff);
+  const u32 = (v) => b.push(v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff);
+  const mstr = (s) => { const e = [...ENC.encode(s)]; u32(e.length); b.push(...e); };
+  const tys = (xs) => { u16(xs.length); for (const x of xs) b.push(META_TY[x]); };
+  u16(ENTRIES.length);
+  for (const e of ENTRIES) { mstr(e.name); tys(e.params); tys(e.results); }
+  u16(1); mstr("memory");
+  u16(HOST_IMPORTS.length);
+  for (const imp of HOST_IMPORTS) { mstr(imp.module); mstr(imp.name); tys(imp.params); tys(imp.results); }
+  u16(CONTROLS.length);
+  for (const c of CONTROLS) mstr(c);
+  u32(0); u32(16);
+  return b;
+}
+
 export function jspiReturnWasm() {
   const types = [
-    { params: [], results: [] },             // init and resume
-    { params: [], results: ["i32"] },        // i32 imports and entries
-    { params: [], results: ["i64"] },        // i64 import and entry
-    { params: ["i32"], results: ["i32"] },   // loop helper and tick import
-    { params: [], results: ["i32"] },        // weave.poll
-    { params: ["i32"], results: ["i32"] },   // loop entry
+    [[], []], [[], ["i32"]], [[], ["i64"]], [["i32"], ["i32"]], [[], ["i32"]], [["i32"], ["i32"]],
   ];
-  const functionImports = [
-    { module: "host", name: "value", type: 1 },
-    { module: "host", name: "wide", type: 2 },
-    { module: "host", name: "tick", type: 3 },
-    { module: "host", name: "load", type: 1 },
-    { module: "host", name: "first", type: 1 },
-    { module: "host", name: "second", type: 1 },
-    { module: "weave", name: "poll", type: 4 },
+  const imports = [
+    ["host", "value", 1], ["host", "wide", 2], ["host", "tick", 3],
+    ["host", "load", 1], ["host", "first", 1], ["host", "second", 1], ["weave", "poll", 4],
   ];
-  const functionTypeIndices = [0, 0, 3, 1, 2, 5, 1, 1];
-  const functionExports = [
-    ["__weave_init", 7],
-    ["__weave_resume", 8],
-    ...entries.map(({ name: entry }, index) => [entry, 10 + index]),
-  ];
-  const exports = [
-    ...functionExports.flatMap(([exportName, index]) => [
-      ...name(exportName), 0, ...uleb(index),
-    ]),
-    ...name("memory"), 2, 0,
-    ...CONTROLS.flatMap((control, index) => [
-      ...name(control), 3, ...uleb(index),
-    ]),
-  ];
-  const init = functionBody([
-    ...i32Const(0), 0x10, 3, ...i32Store(64),
-  ]);
-  const resume = functionBody([
-    ...setGlobal(0, 0),
-    ...setGlobal(1, 0),
-    ...i32Const(0), ...i32Const(0), ...i32Load(64), 0x10, 5, 0x6a,
-    ...i32Store(0),
-  ]);
-  const helper = functionBody([
-    ...i32Const(0), 0x21, 1,
-    ...i32Const(0), 0x21, 2,
-    0x02, 0x40,
-      0x03, 0x40,
-        0x20, 1, 0x20, 0, 0x4f, 0x0d, 1,
-        0x20, 1, ...i32Const(1), 0x6a, 0x22, 1,
-        0x10, 2,
-        0x20, 2, 0x6a, 0x21, 2,
-        0x0c, 0,
-      0x0b,
-    0x0b,
-    0x20, 2,
+  const fnTypes = [0, 0, 3, 1, 2, 5, 1, 1];
+  const fnExports = [["__weave_init", 7], ["__weave_resume", 8], ...ENTRIES.map((e, i) => [e.name, 10 + i])];
+
+  const init = fnBody([...i32(0), 0x10, 3, ...store32(64)]);
+  const resume = fnBody([...setG(0, 0), ...setG(1, 0), ...i32(0), ...i32(0), ...load32(64), 0x10, 5, 0x6a, ...store32(0)]);
+  const helper = fnBody([
+    ...i32(0), 0x21, 1, ...i32(0), 0x21, 2,
+    0x02, 0x40, 0x03, 0x40,
+      0x20, 1, 0x20, 0, 0x4f, 0x0d, 1,
+      0x20, 1, ...i32(1), 0x6a, 0x22, 1,
+      0x10, 2, 0x20, 2, 0x6a, 0x21, 2, 0x0c, 0,
+    0x0b, 0x0b, 0x20, 2,
   ], ["i32", "i32"]);
-  const add = entryBody(0, [
-    ...i32Const(0),
-    0x10, 0, ...i32Const(5), 0x6a,
-    ...i32Store(0),
-    ...i32Const(0), ...i32Load(0),
-  ]);
-  const wide = entryBody(1, [
-    ...i32Const(0),
-    0x10, 1, ...i64Const(7), 0x7c,
-    0x37, 0x03, 0,
-    ...i32Const(0), 0x29, 0x03, 0,
-  ]);
-  const loop = functionBody([
-    ...selectEntry(2),
-    ...i32Const(0),
-    0x20, 0, 0x10, 9,
-    ...i32Store(0),
-    ...i32Const(0), ...i32Load(0),
-  ]);
-  const read = entryBody(3, [
-    ...i32Const(0), ...i32Const(0), ...i32Load(64),
-    ...i32Store(0),
-    ...i32Const(0), ...i32Load(0),
-  ]);
+  const add = entryBody(0, [...i32(0), 0x10, 0, ...i32(5), 0x6a, ...store32(0), ...i32(0), ...load32(0)]);
+  const wide = entryBody(1, [...i32(0), 0x10, 1, 0x42, ...sleb(7), 0x7c, 0x37, 0x03, 0, ...i32(0), 0x29, 0x03, 0]);
+  const loop = entryBody(2, [...i32(0), 0x20, 0, 0x10, 9, ...store32(0), ...i32(0), ...load32(0)]);
+  const read = entryBody(3, [...i32(0), ...i32(0), ...load32(64), ...store32(0), ...i32(0), ...load32(0)]);
   const checkpoint = entryBody(4, [
-    ...i32Const(0), 0x10, 4, ...i32Store(64),
-    0x10, 6,
-    0x04, 0x40,
-      ...setGlobal(0, 1),
-      ...setGlobal(1, 1),
-      ...i32Const(0),
-      0x0f,
-    0x0b,
-    ...i32Const(0), ...i32Const(0), ...i32Load(64), 0x10, 5, 0x6a,
-    ...i32Store(0),
-    ...i32Const(0), ...i32Load(0),
+    ...i32(0), 0x10, 4, ...store32(64),
+    0x10, 6, 0x04, 0x40, ...setG(0, 1), ...setG(1, 1), ...i32(0), 0x0f, 0x0b,
+    ...i32(0), ...i32(0), ...load32(64), 0x10, 5, 0x6a, ...store32(0), ...i32(0), ...load32(0),
   ]);
-  const codeBodies = [init, resume, helper, add, wide, loop, read, checkpoint];
-  const memoryAndGlobals = [
-    ...section(5, [1, 0, 1]),
-    ...section(6, [
-      ...uleb(CONTROLS.length),
-      ...CONTROLS.flatMap(() => [0x7f, 1, 0x41, 0, 0x0b]),
-    ]),
-  ];
+
+  const bodies = [init, resume, helper, add, wide, loop, read, checkpoint];
   const wasm = Uint8Array.from([
     ...HEADER,
-    ...section(1, encodeTypes(types)),
-    ...section(2, [
-      ...uleb(functionImports.length),
-      ...functionImports.flatMap(({ module, name: importName, type }) => [
-        ...name(module), ...name(importName), 0, ...uleb(type),
-      ]),
+    ...sec(1, [...uleb(types.length), ...types.flatMap(([p, r]) => [0x60, ...uleb(p.length), ...p.map((t) => CORE_TY[t]), ...uleb(r.length), ...r.map((t) => CORE_TY[t])])]),
+    ...sec(2, [...uleb(imports.length), ...imports.flatMap(([m, n, t]) => [...str(m), ...str(n), 0, ...uleb(t)])]),
+    ...sec(3, [...uleb(fnTypes.length), ...fnTypes.flatMap(uleb)]),
+    ...sec(5, [1, 0, 1]),
+    ...sec(6, [...uleb(CONTROLS.length), ...CONTROLS.flatMap(() => [0x7f, 1, 0x41, 0, 0x0b])]),
+    ...sec(7, [
+      ...uleb(fnExports.length + 1 + CONTROLS.length),
+      ...fnExports.flatMap(([n, i]) => [...str(n), 0, ...uleb(i)]),
+      ...str("memory"), 2, 0,
+      ...CONTROLS.flatMap((c, i) => [...str(c), 3, ...uleb(i)]),
     ]),
-    ...section(3, [
-      ...uleb(functionTypeIndices.length),
-      ...functionTypeIndices.flatMap((type) => uleb(type)),
-    ]),
-    ...memoryAndGlobals,
-    ...section(7, [
-      ...uleb(functionExports.length + 1 + CONTROLS.length),
-      ...exports,
-    ]),
-    ...section(10, [
-      ...uleb(codeBodies.length),
-      ...codeBodies.flat(),
-    ]),
-    ...section(0, [...name("weave.meta"), ...encodeMeta(entries, hostImports)]),
+    ...sec(10, [...uleb(bodies.length), ...bodies.flat()]),
+    ...sec(0, [...str("weave.meta"), ...encodeMeta()]),
   ]);
-  if (!WebAssembly.validate(wasm)) {
-    try {
-      new WebAssembly.Module(wasm);
-    } catch (error) {
-      throw new Error("generated JSPI return-value fixture is invalid WebAssembly", { cause: error });
-    }
-    throw new Error("generated JSPI return-value fixture is invalid WebAssembly");
-  }
+  if (!WebAssembly.validate(wasm)) throw new Error("generated JSPI return-value fixture is invalid WebAssembly");
   validateModuleAbi(wasm);
   return wasm;
 }

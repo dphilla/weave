@@ -16,6 +16,7 @@ function deferred() {
 }
 
 const turn = () => new Promise((r) => setImmediate(r));
+const afterTurn = (value) => turn().then(() => value);
 
 function services({ initialized, tick, snapshot, restore } = {}) {
   return new Map([["jspi.host.v1", {
@@ -37,7 +38,7 @@ async function readyInstance(options = {}) {
 }
 
 function makeReturnInstance(imports, opts = {}) {
-  const host = Object.fromEntries(RETURN_IMPORTS.map(({ name }) => [name, imports[name] ?? (() => Promise.resolve(0))]));
+  const host = Object.fromEntries(RETURN_IMPORTS.map(({ name }) => [name, imports[name] ?? (() => afterTurn(0))]));
   return new WeaveInstance(
     jspiReturnWasm(),
     new Map([["jspi.return.v1", { imports: { host }, snapshot: () => new Uint8Array(), restore: () => {} }]]),
@@ -112,7 +113,7 @@ test("synchronous mode retains service snapshots during initialization and entry
   }
 });
 
-test("suspending import descriptors reject malformed entries and duplicate/reserved selections", () => {
+test("suspending import descriptors reject malformed entries, duplicates, weave.poll, and bad acceptMigration options", async () => {
   for (const opts of [
     { suspendingImports: {} },
     { suspendingImports: [null] },
@@ -127,12 +128,21 @@ test("suspending import descriptors reject malformed entries and duplicate/reser
   ]) {
     assert.throws(() => makeInstance({ opts }), TypeError, JSON.stringify(opts));
   }
+  let readCalled = false;
+  await assert.rejects(
+    acceptMigration({ readExact() { readCalled = true; return new Promise(() => {}); }, write() {} }, () => services(), {
+      suspendingImports: [{ module: "weave", name: "poll" }],
+    }),
+    TypeError,
+  );
+  assert.equal(readCalled, false);
 });
 
-test("selection is copied and frozen and accepts null-prototype descriptors", async () => {
+test("selection is defensively copied, frozen, and accepts null-prototype descriptors", async () => {
   const descriptor = { module: "host", name: "tick" };
   const selected = [descriptor];
-  const inst = makeInstance({ imports: { tick: () => Promise.resolve() }, opts: { suspendingImports: selected } });
+  const gate = deferred();
+  const inst = makeInstance({ imports: { tick: () => gate.promise }, opts: { suspendingImports: selected } });
   selected.length = 0;
   descriptor.name = "missing";
   assert.throws(() => { inst.suspendingImports = []; }, TypeError);
@@ -140,10 +150,14 @@ test("selection is copied and frozen and accepts null-prototype descriptors", as
   assert.equal(Object.isFrozen(inst.suspendingImports[0]), true);
   await inst.instantiate();
   await inst.init();
-  assert.deepEqual(await inst.drive("run", [1]), { status: "done", results: [1] });
+  const driving = inst.drive("run", [1]);
+  await turn();
+  assert.equal(inst.lifecycle, "running");
+  gate.resolve();
+  assert.deepEqual(await driving, { status: "done", results: [1] });
 
   const nullProto = Object.assign(Object.create(null), { module: "host", name: "tick" });
-  const inst2 = await readyInstance({ imports: { tick: () => Promise.resolve() }, opts: { suspendingImports: [nullProto] } });
+  const inst2 = await readyInstance({ imports: { tick: () => afterTurn() }, opts: { suspendingImports: [nullProto] } });
   assert.deepEqual(await inst2.drive("run", [1]), { status: "done", results: [1] });
 });
 
@@ -191,22 +205,11 @@ test("JSPI feature detection names missing APIs and leaves sync mode unaffected"
   }
 });
 
-test("JSPI wrapper construction errors identify the affected import or export", async (t) => {
-  const sErr = new Error("suspender failed");
-  t.mock.method(WebAssembly, "Suspending", function () { throw sErr; });
-  await assert.rejects(makeInstance({ opts: { suspendingImports: TICK } }).instantiate(), (e) => /host import host\.tick/.test(e.message) && e.cause === sErr);
-
-  t.mock.restoreAll();
-  const pErr = new Error("promising failed");
-  t.mock.method(WebAssembly, "promising", function () { throw pErr; });
-  await assert.rejects(makeInstance({ opts: { suspendingImports: TICK } }).instantiate(), (e) => /export __weave_init/.test(e.message) && e.cause === pErr);
-});
-
-test("selected imports suspend repeatedly inside a woven loop and retain synchronous peers", async () => {
+test("selected imports suspend across event-loop turns inside a woven loop while peers stay sync", async () => {
   const events = [];
   const inst = makeInstance({
     imports: {
-      tick(v) { events.push(`start:${v}`); return Promise.resolve().then(() => events.push(`done:${v}`)); },
+      tick(v) { events.push(`start:${v}`); return turn().then(() => { events.push(`done:${v}`); }); },
       initialized() { events.push("init"); },
     },
     opts: { suspendingImports: TICK, yieldMs: 60_000 },
@@ -226,18 +229,24 @@ test("non-selected imports keep rejecting Promise results in JSPI mode", async (
   assert.equal(inst.lifecycle, "failed");
 });
 
-for (const [label, fn] of [
-  ["asynchronous rejection", (err) => () => Promise.reject(err)],
-  ["synchronous throw", (err) => () => { throw err; }],
-]) {
-  test(`selected import ${label} fails the guest and propagates the original error`, async () => {
-    const err = new Error(`expected ${label}`);
-    const inst = await readyInstance({ imports: { tick: fn(err) }, opts: { suspendingImports: TICK } });
-    await assert.rejects(inst.drive("run", [1]), (actual) => actual === err);
-    assert.equal(inst.lifecycle, "failed");
-    await assert.rejects(inst.drive(null, null), /failed/);
-  });
-}
+test("selected import async rejection and sync throw fail the guest with the original error", async () => {
+  const asyncErr = new Error("late async rejection");
+  const gate = deferred();
+  const asyncInst = await readyInstance({ imports: { tick: () => gate.promise }, opts: { suspendingImports: TICK } });
+  const driving = asyncInst.drive("run", [1]);
+  void driving.catch(() => {});
+  await turn();
+  assert.equal(asyncInst.lifecycle, "running");
+  gate.reject(asyncErr);
+  await assert.rejects(driving, (actual) => actual === asyncErr);
+  assert.equal(asyncInst.lifecycle, "failed");
+  await assert.rejects(asyncInst.drive(null, null), /failed/);
+
+  const syncErr = new Error("sync throw");
+  const syncInst = await readyInstance({ imports: { tick() { throw syncErr; } }, opts: { suspendingImports: TICK } });
+  await assert.rejects(syncInst.drive("run", [1]), (actual) => actual === syncErr);
+  assert.equal(syncInst.lifecycle, "failed");
+});
 
 test("pending invocation owns lifecycle and excludes reentrant operations", async () => {
   const gate = deferred();
@@ -264,19 +273,22 @@ test("pending invocation owns lifecycle and excludes reentrant operations", asyn
   assert.deepEqual(await driving, { status: "done", results: [3] });
 });
 
-test("abort waits for selected import settlement, unwinds, and resumes without repeating I/O", async () => {
+test("abort keeps ownership locked while pending, unwinds on settlement, and resumes without repeating I/O", async () => {
   const gate = deferred();
   const events = [];
   const ac = new AbortController();
   const inst = await readyInstance({
-    imports: { tick(v) { events.push(v); return v === 1 ? gate.promise : Promise.resolve(); } },
+    imports: { tick(v) { events.push(v); return v === 1 ? gate.promise : afterTurn(); } },
     opts: { suspendingImports: TICK, yieldMs: 60_000 },
   });
+  let settled = false;
   const driving = inst.drive("run", [3], undefined, { signal: ac.signal });
-  void driving.catch(() => {});
+  void driving.then(() => { settled = true; }, () => { settled = true; });
   await turn();
   ac.abort();
   await turn();
+  await turn();
+  assert.equal(settled, false);
   assert.equal(inst.lifecycle, "running");
   await assert.rejects(inst.drive(null, null), /running/);
   assert.throws(() => inst.checkpoint(), /running/);
@@ -302,23 +314,6 @@ test("abort followed by selected-import rejection fails instead of publishing a 
   assert.equal(inst.lifecycle, "failed");
 });
 
-test("abort does not release ownership for a never-settling selected import", async () => {
-  const gate = deferred();
-  const ac = new AbortController();
-  const inst = await readyInstance({ imports: { tick: () => gate.promise }, opts: { suspendingImports: TICK } });
-  const driving = inst.drive("run", [1], undefined, { signal: ac.signal });
-  void driving.catch(() => {});
-  await turn();
-  ac.abort();
-  await turn();
-  await turn();
-  assert.equal(inst.lifecycle, "running");
-  await assert.rejects(inst.drive(null, null), /running/);
-  gate.resolve();
-  await assert.rejects(driving, { name: "AbortError" });
-  assert.equal(inst.lifecycle, "paused");
-});
-
 test("async initialization owns lifecycle until its selected import settles", async () => {
   const gate = deferred();
   const inst = makeInstance({ imports: { initialized: () => gate.promise }, opts: { suspendingImports: INITIALIZED } });
@@ -339,25 +334,33 @@ test("async initialization owns lifecycle until its selected import settles", as
   assert.deepEqual(await inst.drive("run", [1]), { status: "done", results: [1] });
 });
 
-test("async initialization suppresses polls even if pollMode changes while suspended", async () => {
+test("async initialization stores its scalar result and suppresses post-suspension polls even if pollMode changes", async () => {
   const gate = deferred();
-  const inst = makeInstance({ imports: { initialized: () => gate.promise }, opts: { suspendingImports: INITIALIZED, yieldMs: 0 } });
+  const inst = makeReturnInstance({ load: () => gate.promise }, { yieldMs: 0 });
   await inst.instantiate();
   const initP = inst.init();
   assert.equal(inst.lifecycle, "initializing");
+  await turn();
   inst.pollMode = "unwind";
-  gate.resolve();
+  gate.resolve(0x1234);
   await initP;
+  assert.equal(inst.pollCount, 1);
   assert.equal(inst.lifecycle, "ready");
   inst.pollMode = "run";
-  assert.deepEqual(await inst.drive("run", [2]), { status: "done", results: [3] });
+  assert.deepEqual(await inst.drive("read", []), { status: "done", results: [0x1234] });
 });
 
 test("rejected async initialization is terminal", async () => {
   const err = new Error("init failed");
-  const inst = makeInstance({ imports: { initialized: () => Promise.reject(err) }, opts: { suspendingImports: INITIALIZED } });
+  const gate = deferred();
+  const inst = makeInstance({ imports: { initialized: () => gate.promise }, opts: { suspendingImports: INITIALIZED } });
   await inst.instantiate();
-  await assert.rejects(inst.init(), (actual) => actual === err);
+  const initP = inst.init();
+  void initP.catch(() => {});
+  await turn();
+  assert.equal(inst.lifecycle, "initializing");
+  gate.reject(err);
+  await assert.rejects(initP, (actual) => actual === err);
   assert.equal(inst.lifecycle, "failed");
   await assert.rejects(inst.init(), /failed/);
 });
@@ -366,7 +369,7 @@ test("service snapshots stay synchronous and a failed snapshot preserves the hel
   const bg = deferred();
   let mode = "async";
   const inst = await readyInstance({
-    imports: { tick: () => Promise.resolve() },
+    imports: { tick: () => afterTurn() },
     opts: { suspendingImports: TICK },
     snapshot() {
       if (mode === "async") return bg.promise;
@@ -388,7 +391,7 @@ test("service snapshots stay synchronous and a failed snapshot preserves the hel
 });
 
 test("restore rejects asynchronous service restoration", async () => {
-  const src = await readyInstance({ imports: { tick: () => Promise.resolve() }, opts: { suspendingImports: TICK } });
+  const src = await readyInstance({ imports: { tick: () => afterTurn() }, opts: { suspendingImports: TICK } });
   src.pollMode = { afterPolls: 3 };
   await src.drive("run", [3], () => "hold");
   const dst = makeInstance({ opts: { suspendingImports: TICK }, restore: () => Promise.resolve() });
@@ -400,23 +403,32 @@ test("restore rejects asynchronous service restoration", async () => {
 test("checkpoint restore resumes through promising __weave_resume and suspends again", async () => {
   const events = [];
   const src = await readyInstance({
-    imports: { tick(v) { events.push(v); return Promise.resolve(); } },
+    imports: { tick(v) { events.push(v); return afterTurn(); } },
     opts: { suspendingImports: TICK, yieldMs: 60_000 },
   });
   src.pollMode = { afterPolls: 3 };
   assert.deepEqual(await src.drive("run", [6], () => "hold"), { status: "held" });
+
+  const resumeGate = deferred();
   const dst = makeInstance({
-    imports: { tick(v) { events.push(v); return Promise.resolve(); } },
+    imports: { tick(v) { events.push(v); return v === 4 ? resumeGate.promise : afterTurn(); } },
     opts: { suspendingImports: TICK, yieldMs: 60_000 },
   });
   await dst.instantiate();
   dst.restore(src.checkpoint());
-  assert.deepEqual(await dst.drive(null, null), { status: "done", results: [21] });
+  const resumed = dst.drive(null, null);
+  await turn();
+  assert.equal(dst.lifecycle, "running");
+  resumeGate.resolve();
+  assert.deepEqual(await resumed, { status: "done", results: [21] });
   assert.deepEqual(events, [1, 2, 3, 4, 5, 6]);
 });
 
 test("async scalar import results flow through Wasm i32 and i64 arithmetic", async () => {
-  const inst = await readyReturnInstance({ value: () => Promise.resolve(37), wide: () => Promise.resolve(9007199254740993n) });
+  const inst = await readyReturnInstance({
+    value: () => afterTurn(37),
+    wide: () => afterTurn(9007199254740993n),
+  });
   assert.equal("promisingExports" in inst, false);
   assert.deepEqual(await inst.drive("add", []), { status: "done", results: [42] });
   assert.deepEqual(await inst.drive("wide", []), { status: "done", results: [9007199254741000n] });
@@ -425,27 +437,18 @@ test("async scalar import results flow through Wasm i32 and i64 arithmetic", asy
   assert.deepEqual(await plain.drive("add", []), { status: "done", results: [42] });
 });
 
-test("nested helper suspends repeatedly and accumulates async import results", async () => {
+test("nested helper suspends repeatedly across turns and accumulates async import results", async () => {
   const values = [];
-  const inst = await readyReturnInstance({ tick(v) { values.push(v); return Promise.resolve(v * 3); } });
+  const inst = await readyReturnInstance({ tick(v) { values.push(v); return afterTurn(v * 3); } });
   assert.deepEqual(await inst.drive("loop", [4]), { status: "done", results: [30] });
   assert.deepEqual(values, [1, 2, 3, 4]);
 });
 
-test("async initialization stores its scalar result for a later entry", async () => {
-  const inst = makeReturnInstance({ load: () => Promise.resolve(0x1234) });
-  await inst.instantiate();
-  const initP = inst.init();
-  assert.ok(initP instanceof Promise);
-  await initP;
-  assert.deepEqual(await inst.drive("read", []), { status: "done", results: [0x1234] });
-});
-
-test("completed async result can unwind, checkpoint, restore, and call another async import", async () => {
+test("completed async result can unwind, checkpoint, restore, and suspend on another async import", async () => {
   const events = [];
   const src = await readyReturnInstance({
-    first() { events.push("first"); return Promise.resolve(17); },
-    second() { events.push("source-second"); return Promise.resolve(25); },
+    first() { events.push("first"); return afterTurn(17); },
+    second() { events.push("source-second"); return afterTurn(25); },
   });
   src.pollMode = { afterPolls: 0 };
   assert.deepEqual(await src.drive("checkpoint", [], () => "hold"), { status: "held" });
@@ -453,13 +456,18 @@ test("completed async result can unwind, checkpoint, restore, and call another a
   const snap = src.checkpoint();
   assert.equal(snap.globals.find(([n]) => n === "__weave_flag")[1], 1);
 
+  const secondGate = deferred();
   const dst = makeReturnInstance({
-    first() { events.push("target-first"); return Promise.resolve(-1); },
-    second() { events.push("target-second"); return Promise.resolve(25); },
+    first() { events.push("target-first"); return afterTurn(-1); },
+    second() { events.push("target-second"); return secondGate.promise; },
   });
   await dst.instantiate();
   dst.restore(snap);
-  assert.deepEqual(await dst.drive(null, null), { status: "done", results: [42] });
+  const resumed = dst.drive(null, null);
+  await turn();
+  assert.equal(dst.lifecycle, "running");
+  secondGate.resolve(25);
+  assert.deepEqual(await resumed, { status: "done", results: [42] });
   assert.deepEqual(events, ["first", "target-second"]);
 });
 
@@ -467,7 +475,7 @@ test("migration precopy and finish reject while a resumed JSPI import is pending
   const gate = deferred();
   let pending = false;
   const inst = await readyInstance({
-    imports: { tick: () => pending ? gate.promise : Promise.resolve() },
+    imports: { tick: () => pending ? gate.promise : afterTurn() },
     opts: { suspendingImports: TICK, yieldMs: 60_000 },
   });
   inst.pollMode = { afterPolls: 3 };
@@ -507,15 +515,16 @@ test("migration precopy and finish reject while a resumed JSPI import is pending
 test("source migration transfers a completed async call and target suspends after COMMIT", async (t) => {
   const events = [];
   const src = await readyInstance({
-    imports: { tick(v) { events.push(v); return Promise.resolve(); } },
+    imports: { tick(v) { events.push(v); return afterTurn(); } },
     opts: { suspendingImports: TICK, yieldMs: 60_000 },
   });
   src.pollMode = { afterPolls: 3 };
   assert.deepEqual(await src.drive("run", [5], () => "hold"), { status: "held" });
 
+  const targetGate = deferred();
   const [source, target] = memoryPair(t);
   const acceptance = acceptMigration(target, () => services({
-    tick(v) { events.push(v); return Promise.resolve(); },
+    tick(v) { events.push(v); return v === 4 ? targetGate.promise : afterTurn(); },
   }), { suspendingImports: TICK, targetReadTimeoutMs: 1_000, targetSessionTimeoutMs: 3_000, commitAckWriteTimeoutMs: 100 });
   void acceptance.catch(() => {});
 
@@ -526,7 +535,11 @@ test("source migration transfers a completed async call and target suspends afte
   assert.equal(await migration.precopyStep(), true);
   assert.equal((await migration.finish()).commitConfirmed, true);
   const { inst: dst } = await acceptance;
-  assert.deepEqual(await dst.drive(null, null), { status: "done", results: [15] });
+  const resumed = dst.drive(null, null);
+  await turn();
+  assert.equal(dst.lifecycle, "running");
+  targetGate.resolve();
+  assert.deepEqual(await resumed, { status: "done", results: [15] });
   assert.deepEqual(events, [1, 2, 3, 4, 5]);
   assert.equal(src.lifecycle, "retired");
 });

@@ -85,7 +85,11 @@ export function jspiReturnWasm() {
   const fnTypes = [0, 0, 3, 1, 2, 5, 1, 1];
   const fnExports = [["__weave_init", 7], ["__weave_resume", 8], ...ENTRIES.map((e, i) => [e.name, 10 + i])];
 
-  const init = fnBody([...i32(0), 0x10, 3, ...store32(64)]);
+  const init = fnBody([
+    0x10, 3, 0x21, 0, // local0 = host.load()
+    0x10, 6, 0x04, 0x40, ...setG(0, 1), ...setG(1, 1), 0x0f, 0x0b, // weave.poll() must return 0 during init
+    ...i32(0), 0x20, 0, ...store32(64),
+  ], ["i32"]);
   const resume = fnBody([...setG(0, 0), ...setG(1, 0), ...i32(0), ...i32(0), ...load32(64), 0x10, 5, 0x6a, ...store32(0)]);
   const helper = fnBody([
     ...i32(0), 0x21, 1, ...i32(0), 0x21, 2,

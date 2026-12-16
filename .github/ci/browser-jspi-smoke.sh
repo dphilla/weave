@@ -55,4 +55,4 @@ CHROME_BIN="$(find_chrome)" || {
   exit 1
 }
 
-CHROME_BIN="$CHROME_BIN" "$NODE_BIN" demos/browser-jspi/e2e-smoke.mjs
+CHROME_BIN="$CHROME_BIN" "$NODE_BIN" js/test-support/browser-jspi-smoke.mjs

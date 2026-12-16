@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Weave JSPI browser smoke test</title>
+    <title>Weave JSPI Browser Smoke Test</title>
     <style>
       body { font: 14px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; max-width: 720px; margin: 32px auto; padding: 0 20px; color: #16181a; background: #fafaf8; }
       h1 { font-size: 18px; margin: 0 0 8px; }
@@ -21,20 +21,12 @@
       import { WeaveInstance } from "/weave.mjs";
       import { jspiReturnWasm } from "/jspi-return-fixture.mjs";
 
-      function assert(condition, message) {
-        if (!condition) throw new Error(message);
-      }
+      const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+      const later = (value) => new Promise((r) => window.setTimeout(() => r(value), 8));
+      const NAMES = ["value", "wide", "tick", "load", "first", "second"];
 
-      function later(value) {
-        return new Promise((resolve) => window.setTimeout(() => resolve(value), 8));
-      }
-
-      function instance(imports) {
-        const names = ["value", "wide", "tick", "load", "first", "second"];
-        const host = Object.fromEntries(names.map((name) => [
-          name,
-          imports[name] ?? (() => later(0)),
-        ]));
+      function makeInstance(imports) {
+        const host = Object.fromEntries(NAMES.map((n) => [n, imports[n] ?? (() => later(0))]));
         return new WeaveInstance(
           jspiReturnWasm(),
           new Map([["jspi.browser.v1", {
@@ -42,74 +34,52 @@
             snapshot: () => new Uint8Array(),
             restore: () => {},
           }]]),
-          {
-            suspendingImports: names.map((name) => ({ module: "host", name })),
-          },
+          { suspendingImports: NAMES.map((name) => ({ module: "host", name })) },
         );
       }
 
       async function run() {
+        document.querySelector("#meta").textContent = navigator.userAgent;
         assert(typeof WebAssembly.Suspending === "function", "WebAssembly.Suspending is unavailable");
         assert(typeof WebAssembly.promising === "function", "WebAssembly.promising is unavailable");
 
-        document.querySelector("#meta").textContent = navigator.userAgent;
-        const scalar = instance({
-          value: () => later(40),
-          wide: () => later(9007199254740993n),
-        });
+        const scalar = makeInstance({ value: () => later(40), wide: () => later(9007199254740993n) });
         await scalar.instantiate();
         await scalar.init();
-        const addOutcome = await scalar.drive("add", []);
-        assert(addOutcome.status === "done" && addOutcome.results[0] === 45, "WeaveInstance lost the i32 entry result");
-        const wideOutcome = await scalar.drive("wide", []);
-        assert(wideOutcome.status === "done" && wideOutcome.results[0] === 9007199254741000n, "WeaveInstance lost the i64 entry result");
+        const add = await scalar.drive("add", []);
+        assert(add.status === "done" && add.results[0] === 45, "i32 result mismatch");
+        const wide = await scalar.drive("wide", []);
+        assert(wide.status === "done" && wide.results[0] === 9007199254741000n, "i64 result mismatch");
 
         const ticks = [];
-        const repeated = instance({
-          tick(value) {
-            ticks.push(value);
-            return later(value * 2);
-          },
-        });
+        const repeated = makeInstance({ tick(v) { ticks.push(v); return later(v * 2); } });
         await repeated.instantiate();
         await repeated.init();
-        assert((await repeated.drive("loop", [3])).results[0] === 12, "nested repeated suspensions returned the wrong sum");
-        assert(ticks.join(",") === "1,2,3", `expected three ordered suspensions, got ${ticks.join(",")}`);
+        assert((await repeated.drive("loop", [3])).results[0] === 12, "nested repeated suspensions mismatch");
+        assert(ticks.join(",") === "1,2,3", `expected ticks 1,2,3, got ${ticks.join(",")}`);
 
-        const initialized = instance({ load: () => later(0x1234) });
+        const initialized = makeInstance({ load: () => later(0x1234) });
         await initialized.instantiate();
         await initialized.init();
-        assert((await initialized.drive("read", [])).results[0] === 0x1234, "async init result was not stored in memory");
+        assert((await initialized.drive("read", [])).results[0] === 0x1234, "async init result mismatch");
 
         const calls = [];
-        const source = instance({
-          first() {
-            calls.push("first");
-            return later(17);
-          },
-        });
+        const source = makeInstance({ first() { calls.push("first"); return later(17); } });
         await source.instantiate();
         await source.init();
         source.pollMode = { afterPolls: 0 };
-        const outcome = await source.drive("checkpoint", [], () => "hold");
-        assert(outcome.status === "held", "entry did not hold after its normal poll unwind");
+        assert((await source.drive("checkpoint", [], () => "hold")).status === "held", "expected held unwind");
         const snapshot = source.checkpoint();
 
-        const target = instance({
-          first() {
-            calls.push("unexpected-first");
-            return later(-1);
-          },
-          second() {
-            calls.push("second");
-            return later(25);
-          },
+        const target = makeInstance({
+          first() { calls.push("unexpected-first"); return later(-1); },
+          second() { calls.push("second"); return later(25); },
         });
         await target.instantiate();
         target.restore(snapshot);
         const resumed = await target.drive(null, null);
-        assert(resumed.status === "done" && resumed.results[0] === 42, "restored resume returned the wrong value");
-        assert(calls.join(",") === "first,second", `unexpected restored import calls: ${calls.join(",")}`);
+        assert(resumed.status === "done" && resumed.results[0] === 42, "restored resume mismatch");
+        assert(calls.join(",") === "first,second", `unexpected import calls: ${calls.join(",")}`);
 
         return [
           "JSPI feature detection: passed (WebAssembly.Suspending + WebAssembly.promising)",

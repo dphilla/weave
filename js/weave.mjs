@@ -913,54 +913,6 @@ function requireSynchronous(result, operation) {
   }
 }
 
-function declaredModuleImports(wasm) {
-  const imports = [];
-  const state = { pos: 8 };
-  while (state.pos < wasm.length) {
-    const id = wasm[state.pos++];
-    const size = readU32Leb(wasm, state, wasm.length, "section size");
-    const sectionEnd = state.pos + size;
-    if (!Number.isSafeInteger(sectionEnd) || sectionEnd > wasm.length) {
-      throw new Error("WebAssembly section extends past end of module");
-    }
-    if (id === 2) {
-      const count = readU32Leb(wasm, state, sectionEnd, "import count");
-      for (let i = 0; i < count; i++) {
-        const module = readName(wasm, state, sectionEnd, "import module name");
-        const name = readName(wasm, state, sectionEnd, "import field name");
-        if (state.pos >= sectionEnd) throw new Error("truncated import descriptor");
-        const kind = wasm[state.pos++];
-        imports.push({ module, name, kind });
-        switch (kind) {
-          case 0:
-            readU32Leb(wasm, state, sectionEnd, "imported function type index");
-            break;
-          case 1:
-            skipReferenceType(wasm, state, sectionEnd, "imported table reference type");
-            memoryLimits(wasm, state, sectionEnd, "imported table limits");
-            break;
-          case 2:
-            memoryLimits(wasm, state, sectionEnd, "imported memory");
-            break;
-          case 3:
-            readGlobalType(wasm, state, sectionEnd, "imported global");
-            break;
-          case 4:
-            if (state.pos >= sectionEnd) throw new Error("truncated tag attribute");
-            state.pos++;
-            readU32Leb(wasm, state, sectionEnd, "imported tag type index");
-            break;
-          default:
-            throw new Error(`unknown import descriptor ${kind}`);
-        }
-      }
-      if (state.pos !== sectionEnd) throw new Error("import section has trailing bytes");
-    }
-    state.pos = sectionEnd;
-  }
-  return imports;
-}
-
 function normalizeSuspendingImports(value) {
   if (value === undefined) return Object.freeze([]);
   if (!Array.isArray(value)) {
@@ -1091,7 +1043,7 @@ export class WeaveInstance {
               suppliedFunctions.add(key);
               if (selectedImports.has(key)) {
                 try {
-                  imports[mod][name] = new WebAssembly.Suspending((...args) => value(...args));
+                  imports[mod][name] = new WebAssembly.Suspending(value);
                 } catch (error) {
                   throw new Error(
                     `failed to create JSPI suspending wrapper for host import ${mod}.${name}`,
@@ -1111,22 +1063,22 @@ export class WeaveInstance {
           }
         }
       }
+      const module = await WebAssembly.compile(this.wasmBytes);
       if (selectedImports.size > 0) {
-        const declared = declaredModuleImports(this.wasmBytes);
-        for (const { module, name } of this.suspendingImports) {
+        const declared = WebAssembly.Module.imports(module);
+        for (const { module: mod, name } of this.suspendingImports) {
           const isDeclaredFunction = declared.some(
-            (item) => item.module === module && item.name === name && item.kind === 0,
+            (item) => item.module === mod && item.name === name && item.kind === "function",
           );
           if (!isDeclaredFunction) {
-            throw new TypeError(`suspending import ${module}.${name} is not a declared function import`);
+            throw new TypeError(`suspending import ${mod}.${name} is not a declared function import`);
           }
-          const key = JSON.stringify([module, name]);
-          if (!suppliedFunctions.has(key)) {
-            throw new TypeError(`suspending import ${module}.${name} must be supplied as a JavaScript function`);
+          if (!suppliedFunctions.has(JSON.stringify([mod, name]))) {
+            throw new TypeError(`suspending import ${mod}.${name} must be supplied as a JavaScript function`);
           }
         }
       }
-      const { instance } = await WebAssembly.instantiate(this.wasmBytes, imports);
+      const instance = await WebAssembly.instantiate(module, imports);
       const promisingExports = selectedImports.size > 0 ? new Map() : null;
       if (promisingExports !== null) {
         const exportNames = [

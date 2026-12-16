@@ -913,6 +913,52 @@ function requireSynchronous(result, operation) {
   }
 }
 
+function normalizeSuspendingImports(value) {
+  if (value === undefined) return Object.freeze([]);
+  if (!Array.isArray(value)) {
+    throw new TypeError("suspendingImports must be an array");
+  }
+  const normalized = [];
+  const seen = new Set();
+  for (const [index, descriptor] of value.entries()) {
+    const proto = descriptor === null || typeof descriptor !== "object"
+      ? undefined
+      : Object.getPrototypeOf(descriptor);
+    if (proto === undefined || (proto !== null && Object.getPrototypeOf(proto) !== null)) {
+      throw new TypeError(`suspendingImports[${index}] must be a plain { module, name } object`);
+    }
+    const keys = Reflect.ownKeys(descriptor);
+    if (keys.length !== 2 || !keys.includes("module") || !keys.includes("name")) {
+      throw new TypeError(`suspendingImports[${index}] must contain only module and name`);
+    }
+    const moduleProperty = Object.getOwnPropertyDescriptor(descriptor, "module");
+    const nameProperty = Object.getOwnPropertyDescriptor(descriptor, "name");
+    if (!moduleProperty || !("value" in moduleProperty) ||
+      !nameProperty || !("value" in nameProperty)) {
+      throw new TypeError(`suspendingImports[${index}] module and name must be data properties`);
+    }
+    const { module, name } = descriptor;
+    if (typeof module !== "string" || module.length === 0) {
+      throw new TypeError(`suspendingImports[${index}].module must be a non-empty string`);
+    }
+    if (typeof name !== "string" || name.length === 0) {
+      throw new TypeError(`suspendingImports[${index}].name must be a non-empty string`);
+    }
+    unicodeScalarUtf8(module, `suspendingImports[${index}].module`);
+    unicodeScalarUtf8(name, `suspendingImports[${index}].name`);
+    if (module === "weave" && name === "poll") {
+      throw new TypeError("weave.poll cannot be a suspending import");
+    }
+    const key = JSON.stringify([module, name]);
+    if (seen.has(key)) {
+      throw new TypeError(`duplicate suspending import ${module}.${name}`);
+    }
+    seen.add(key);
+    normalized.push(Object.freeze({ module, name }));
+  }
+  return Object.freeze(normalized);
+}
+
 /**
  * services: Map name -> { imports: {module: {name: fn}}, snapshot(): Uint8Array,
  *                         restore(bytes): void }
@@ -920,6 +966,11 @@ function requireSynchronous(result, operation) {
  * effects; fence external resource ownership at the application layer.
  */
 export class WeaveInstance {
+  /**
+   * @param {Uint8Array} wasmBytes
+   * @param {Map} services
+   * @param {{ yieldMs?: number, suspendingImports?: Array<{ module: string, name: string }> }} opts
+   */
   constructor(wasmBytes, services, opts = {}) {
     // Own the module bytes and service membership used for its identity.
     // Service implementation objects themselves remain application-owned.
@@ -945,12 +996,16 @@ export class WeaveInstance {
     if (!Number.isFinite(this.yieldMs) || this.yieldMs < 0) {
       throw new RangeError("yieldMs must be a finite non-negative number");
     }
+    Object.defineProperty(this, "suspendingImports", {
+      value: normalizeSuspendingImports(opts.suspendingImports),
+      enumerable: true,
+    });
     this.lastYield = 0;
     // poll behavior: "run" | "unwind" | "initializing" | {afterPolls: n}
     this.pollMode = "run";
     this.pollCount = 0;
     this.instance = null;
-    instanceLifecycles.set(this, { state: "created", driver: null, migration: null });
+    instanceLifecycles.set(this, { state: "created", driver: null, migration: null, promisingExports: null });
   }
 
   /** Host-side lifecycle; independent of caller-writable Wasm globals. */
@@ -960,7 +1015,21 @@ export class WeaveInstance {
     const life = requireInstanceState(this, "instantiate", ["created"]);
     life.state = "instantiating";
     try {
+      const selectedImports = new Set(
+        this.suspendingImports.map(({ module, name }) => JSON.stringify([module, name])),
+      );
+      if (selectedImports.size > 0) {
+        const missingApis = [];
+        if (typeof WebAssembly.Suspending !== "function") missingApis.push("WebAssembly.Suspending");
+        if (typeof WebAssembly.promising !== "function") missingApis.push("WebAssembly.promising");
+        if (missingApis.length > 0) {
+          throw new TypeError(
+            `JSPI (suspendingImports) was requested on an unsupported runtime; missing ${missingApis.join(" and ")}`,
+          );
+        }
+      }
       const imports = Object.create(null);
+      const suppliedFunctions = new Set();
       imports.weave = Object.assign(Object.create(null), { poll: () => this._poll() });
       for (const svc of this.services.values()) {
         for (const [mod, fns] of Object.entries(svc.imports ?? {})) {
@@ -969,16 +1038,64 @@ export class WeaveInstance {
             if (Object.hasOwn(imports[mod], name)) {
               throw new TypeError(`duplicate or reserved host import ${mod}.${name}`);
             }
-            imports[mod][name] = typeof value === "function" ? (...args) => {
-              const result = value(...args);
-              requireSynchronous(result, `host import ${mod}.${name}`);
-              return result;
-            } : value;
+            if (typeof value === "function") {
+              const key = JSON.stringify([mod, name]);
+              suppliedFunctions.add(key);
+              if (selectedImports.has(key)) {
+                try {
+                  imports[mod][name] = new WebAssembly.Suspending(value);
+                } catch (error) {
+                  throw new Error(
+                    `failed to create JSPI suspending wrapper for host import ${mod}.${name}`,
+                    { cause: error },
+                  );
+                }
+              } else {
+                imports[mod][name] = (...args) => {
+                  const result = value(...args);
+                  requireSynchronous(result, `host import ${mod}.${name}`);
+                  return result;
+                };
+              }
+            } else {
+              imports[mod][name] = value;
+            }
           }
         }
       }
-      const { instance } = await WebAssembly.instantiate(this.wasmBytes, imports);
+      const module = await WebAssembly.compile(this.wasmBytes);
+      if (selectedImports.size > 0) {
+        const declared = WebAssembly.Module.imports(module);
+        for (const { module: mod, name } of this.suspendingImports) {
+          const isDeclaredFunction = declared.some(
+            (item) => item.module === mod && item.name === name && item.kind === "function",
+          );
+          if (!isDeclaredFunction) {
+            throw new TypeError(`suspending import ${mod}.${name} is not a declared function import`);
+          }
+          if (!suppliedFunctions.has(JSON.stringify([mod, name]))) {
+            throw new TypeError(`suspending import ${mod}.${name} must be supplied as a JavaScript function`);
+          }
+        }
+      }
+      const instance = await WebAssembly.instantiate(module, imports);
+      const promisingExports = selectedImports.size > 0 ? new Map() : null;
+      if (promisingExports !== null) {
+        const exportNames = [
+          "__weave_init",
+          "__weave_resume",
+          ...this.meta.entries.map(({ name }) => name),
+        ];
+        for (const name of new Set(exportNames)) {
+          try {
+            promisingExports.set(name, WebAssembly.promising(instance.exports[name]));
+          } catch (error) {
+            throw new Error(`failed to create JSPI promising wrapper for export ${name}`, { cause: error });
+          }
+        }
+      }
       this.instance = instance;
+      life.promisingExports = promisingExports;
       life.state = "uninitialized";
       return this;
     } catch (error) {
@@ -991,8 +1108,9 @@ export class WeaveInstance {
 
   _poll() {
     this.pollCount++;
-    if (this.pollMode === "initializing") return 0;
-    if (instanceLifecycles.get(this).driver?.signal?.aborted) return 1;
+    const life = instanceLifecycles.get(this);
+    if (life.state === "initializing" || this.pollMode === "initializing") return 0;
+    if (life.driver?.signal?.aborted) return 1;
     if (this.pollMode === "unwind") return 1;
     if (typeof this.pollMode === "object" && "afterPolls" in this.pollMode) {
       if (this.pollMode.afterPolls <= 0) return 1;
@@ -1011,6 +1129,9 @@ export class WeaveInstance {
   memBytes(i = 0) { return new Uint8Array(this.mem(i).buffer); }
 
   init() {
+    if (this.suspendingImports.length > 0) {
+      return this._initAsync();
+    }
     const life = requireInstanceState(this, "init", ["uninitialized"]);
     life.state = "initializing";
     // The relocated guest start function must finish before an entry can run.
@@ -1020,6 +1141,22 @@ export class WeaveInstance {
     this.pollMode = "initializing";
     try {
       this.ex().__weave_init();
+      life.state = "ready";
+    } catch (error) {
+      life.state = "failed";
+      throw error;
+    } finally {
+      this.pollMode = previousPollMode;
+    }
+  }
+
+  async _initAsync() {
+    const life = requireInstanceState(this, "init", ["uninitialized"]);
+    life.state = "initializing";
+    const previousPollMode = this.pollMode;
+    this.pollMode = "initializing";
+    try {
+      await life.promisingExports.get("__weave_init")();
       life.state = "ready";
     } catch (error) {
       life.state = "failed";
@@ -1090,10 +1227,18 @@ export class WeaveInstance {
         try {
           if (phase === "start") {
             this.setG(G.state, STATE_RUN);
-            this.ex()[entry](...args);
+            if (this.suspendingImports.length > 0) {
+              await life.promisingExports.get(entry)(...args);
+            } else {
+              this.ex()[entry](...args);
+            }
             phase = "resume";
           } else {
-            this.ex().__weave_resume();
+            if (this.suspendingImports.length > 0) {
+              await life.promisingExports.get("__weave_resume")();
+            } else {
+              this.ex().__weave_resume();
+            }
           }
           const flag = this.g(G.flag);
           if (flag === FLAG_DONE) {
@@ -1223,6 +1368,10 @@ export class WeaveInstance {
 
   serviceBlobs() {
     const life = instanceLifecycles.get(this);
+    if (this.suspendingImports.length > 0 &&
+      (life.state === "running" || life.state === "initializing")) {
+      throw invalidState("serviceBlobs", life.state);
+    }
     if (life.snapshottingServices || life.restoringServices) {
       throw invalidState("serviceBlobs", "service callback in progress");
     }
@@ -1675,6 +1824,7 @@ export async function acceptMigration(transport, makeServices, opts = {}) {
   if (opts.authorizeOffer !== undefined && typeof opts.authorizeOffer !== "function") {
     throw new TypeError("authorizeOffer must be a function");
   }
+  normalizeSuspendingImports(opts.suspendingImports);
   const targetReadTimeoutMs = opts.targetReadTimeoutMs ?? 120_000;
   const targetSessionTimeoutMs = opts.targetSessionTimeoutMs ?? 10 * 60_000;
   const commitAckWriteTimeoutMs = opts.commitAckWriteTimeoutMs ?? 10;

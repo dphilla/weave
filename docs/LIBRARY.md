@@ -81,6 +81,32 @@ and control I/O without a caller-supplied `setTimeout`/`setImmediate`. `yieldMs`
 must be finite and non-negative. Zero requests an unwind at each available
 host poll; it does not prevent the continuation from advancing.
 
+### Optional JavaScript Promise integration
+
+The JavaScript runtime stays synchronous by default. Select only the host imports that may return Promises:
+
+```js
+const instance = new WeaveInstance(wovenBytes, services, {
+  suspendingImports: [{ module: "host", name: "read" }],
+});
+```
+
+In this mode, the runtime wraps selected imports with `WebAssembly.Suspending` and wraps `__weave_init`, `__weave_resume`, and entry exports with `WebAssembly.promising`. A selected import can return a Promise; its resolved value becomes the Wasm import result. Both APIs must exist. `instantiate()` rejects with an explicit unsupported-runtime error if either API is missing. Unselected imports still must return synchronously.
+
+With `suspendingImports` absent or empty, `init()` remains synchronous and returns `undefined`. With one or more selected imports, `init()` returns a Promise because relocated guest startup can suspend; await it before calling `drive`:
+
+```js
+await instance.instantiate();
+await instance.init();
+const outcome = await instance.drive("run", []);
+```
+
+An invocation owns the instance while a selected import is pending and while the guest continues after it settles. Another `drive`, `init`, or `restore` cannot run during that interval. `checkpoint()` is rejected while an import is pending and becomes available only after it fulfills and the guest reaches a normal `weave.poll` unwind. At that boundary, `onYield` can hold the continuation for checkpointing or migration.
+
+Cancellation remains cooperative. Aborting a signal does not cancel the Promise or release invocation ownership while the guest could still resume. The selected import must settle before the driver can observe cancellation at a safe boundary. If the import rejects, the invocation fails with the original error instead of publishing a resumable `AbortError`. Service `snapshot()` and `restore(bytes)` remain synchronous and represent settled work only; they do not capture or restore an in-flight host operation.
+
+JSPI-backed polling and migration of genuinely pending operations are outside this API. A future design would need to define how polling suspends and how an unfinished external operation transfers ownership.
+
 ### Cooperative cancellation
 
 ```js
@@ -133,11 +159,7 @@ private copies of the supplied bytes. A failure during memory growth or
 service restoration poisons the target; retry with a new instance and fresh
 services, not the partially restored target.
 
-Guest host imports, service `snapshot()`, and `restore(bytes)` are synchronous
-operations. A Promise-returning host import is rejected, its rejection is
-observed, and the executing instance fails; it cannot silently report guest
-completion while host work is still pending. This does not undo any effects
-already performed by an invalid asynchronous implementation.
+Unselected guest host imports and all service `snapshot()` and `restore(bytes)` hooks are synchronous operations. A Promise returned by an unselected host import is rejected, its rejection is observed, and the executing instance fails; it cannot silently report guest completion while host work is still pending. This does not undo any effects already performed by an invalid asynchronous implementation.
 Promise-returning restores are rejected and their rejections observed; an
 unawaited restore must never be followed by PREPARED. Services must stage local
 state without external publication. `weave.poll` is reserved, and two services
